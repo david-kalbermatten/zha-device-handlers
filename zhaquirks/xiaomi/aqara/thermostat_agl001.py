@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
+import time
 from typing import Any, Final
 
 from zha.application.platforms.binary_sensor import (
@@ -20,6 +21,7 @@ from zha.application.platforms.switch import (
     AqaraThermostatWindowDetection,
 )
 import zigpy.types as t
+from zigpy.typing import UNDEFINED, UndefinedType
 from zigpy.zcl import ClusterType, foundation
 from zigpy.zcl.clusters.general import Ota, QueryNextImageCommand
 from zigpy.zcl.clusters.hvac import Thermostat
@@ -60,6 +62,55 @@ CALIBRATED = 0x027B
 SCHEDULE = 0x027D
 SENSOR = 0x027E
 BATTERY_PERCENTAGE = 0x040A
+EXTERNAL_TEMPERATURE = 0x1392
+SENSOR_LINK = 0xFFF2
+
+# Aqara 0xFFF2 external sensor framing protocol constants (matching zigbee2mqtt lumi_trv).
+# The TRV does not talk directly to a temperature sensor; the coordinator emulates a
+# paired sensor using this placeholder IEEE address and pushes temperature frames.
+EXTERNAL_SENSOR_IEEE = bytes.fromhex("00158d00019d1b98")
+SENSOR_TEMP_CHANNEL_SUFFIX = bytes([0x00, 0x01, 0x00, 0x55])
+
+FRAME_COUNTER_PRIMARY = 0x12
+FRAME_COUNTER_SECONDARY = 0x13
+
+FRAME_ACTION_LINK = 0x02
+FRAME_ACTION_UNLINK = 0x04
+FRAME_ACTION_SET_TEMP = 0x05
+
+# Fixed tails for the two 0xFFF2 link frames (contain GBK-encoded labels used by Aqara
+# firmware: "温度" in frame 1 and "设备在线离" in frame 2) and the 12-byte unlink tail.
+LINK_TAIL_1 = (
+    SENSOR_TEMP_CHANNEL_SUFFIX
+    + bytes([0x13, 0x0A, 0x02, 0x00, 0x00, 0x64, 0x04, 0xCE, 0xC2, 0xB6, 0xC8])
+    + bytes([0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x3D, 0x64, 0x65])
+)
+LINK_TAIL_2 = (
+    bytes([0x08, 0x00, 0x07, 0xFD])
+    + bytes(
+        [
+            0x16,
+            0x0A,
+            0x02,
+            0x0A,
+            0xC9,
+            0xE8,
+            0xB1,
+            0xB8,
+            0xD4,
+            0xDA,
+            0xCF,
+            0xDF,
+            0xC0,
+            0xEB,
+        ]
+    )
+    + bytes([0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x3D, 0x04, 0x65])
+)
+UNLINK_TAIL = bytes(12)
+
+MIN_EXTERNAL_TEMP_CENTIDEGREES = 0
+MAX_EXTERNAL_TEMP_CENTIDEGREES = 5500
 
 DAYS_MAP = {
     "mon": 0x02,
@@ -79,6 +130,20 @@ class Preset(t.enum8):
     Manual = 0x00
     Auto = 0x01
     Away = 0x02
+
+
+class SensorMode(t.enum8):
+    """Aqara E1 TRV temperature sensor source."""
+
+    Internal = 0x00
+    External = 0x01
+
+
+def build_aqara_frame(counter: int, action: int, params: bytes) -> bytes:
+    """Wrap params in the Aqara 0xFFF2 vendor-specific frame header."""
+    header = bytes([0xAA, 0x71, len(params) + 3, 0x44, counter])
+    checksum = (512 - sum(header)) & 0xFF
+    return header + bytes([checksum, action, 0x41, len(params)]) + params
 
 
 def _write_succeeded(
@@ -504,6 +569,200 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
             access="rp",
             manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
+        # Local centidegree (0.01 °C) attribute translated to 0xFFF2 temperature frames.
+        # manufacturer_code must match the cluster's effective code (0x115F) so zigpy
+        # reloads persisted values from zigbee.db on restart.
+        external_temperature: Final = ZCLAttributeDef(
+            id=EXTERNAL_TEMPERATURE,
+            type=t.int16s,
+            access="rw",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
+        sensor_link: Final = ZCLAttributeDef(
+            id=SENSOR_LINK,
+            type=t.LVBytes,
+            access="w",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
+
+    LOCAL_ATTRIBUTES: Final[frozenset[int]] = frozenset({EXTERNAL_TEMPERATURE})
+
+    @staticmethod
+    def _build_sensor_mode_frames(
+        is_external: bool, ieee: t.EUI64, timestamp: int
+    ) -> tuple[bytes, bytes]:
+        """Build the pair of 0xFFF2 frames to switch between internal and external sensor."""
+        device_ieee = bytes(reversed(ieee))
+        ts_bytes = struct.pack(">I", timestamp)
+
+        if is_external:
+            params1 = (
+                ts_bytes
+                + bytes([0x3D, 0x04])
+                + device_ieee
+                + EXTERNAL_SENSOR_IEEE
+                + LINK_TAIL_1
+            )
+            params2 = (
+                ts_bytes
+                + bytes([0x3D, 0x05])
+                + device_ieee
+                + EXTERNAL_SENSOR_IEEE
+                + LINK_TAIL_2
+            )
+            action = FRAME_ACTION_LINK
+        else:
+            params1 = ts_bytes + bytes([0x3D, 0x05]) + device_ieee + UNLINK_TAIL
+            params2 = ts_bytes + bytes([0x3D, 0x04]) + device_ieee + UNLINK_TAIL
+            action = FRAME_ACTION_UNLINK
+
+        return (
+            build_aqara_frame(FRAME_COUNTER_PRIMARY, action, params1),
+            build_aqara_frame(FRAME_COUNTER_SECONDARY, action, params2),
+        )
+
+    @staticmethod
+    def _build_external_temp_frame(temp_centidegrees: int) -> bytes:
+        """Build the 0xFFF2 frame sending an external temperature in centidegrees."""
+        temp_buf = struct.pack(">f", float(temp_centidegrees))
+        params = EXTERNAL_SENSOR_IEEE + SENSOR_TEMP_CHANNEL_SUFFIX + temp_buf
+        return build_aqara_frame(FRAME_COUNTER_PRIMARY, FRAME_ACTION_SET_TEMP, params)
+
+    async def read_attributes(
+        self,
+        attributes: list[int | str | foundation.ZCLAttributeDef],
+        allow_cache: bool = False,
+        only_cache: bool = False,
+        manufacturer: int | UndefinedType | None = UNDEFINED,
+        **kwargs,
+    ) -> Any:
+        """Answer local-only attributes from cache without marking them unsupported."""
+        success: dict[int | str | foundation.ZCLAttributeDef, Any] = {}
+        failure: dict[int | str | foundation.ZCLAttributeDef, foundation.Status] = {}
+        remaining: list[int | str | foundation.ZCLAttributeDef] = []
+        local_defs: set[foundation.ZCLAttributeDef] = set()
+
+        for attr in attributes:
+            try:
+                attr_def = self.find_attribute(attr, manufacturer_code=manufacturer)
+            except KeyError:
+                remaining.append(attr)
+                continue
+
+            if attr_def.id not in self.LOCAL_ATTRIBUTES:
+                remaining.append(attr)
+                continue
+
+            if attr_def in local_defs:
+                raise ValueError(
+                    f"Cannot read the same attribute twice in the same call: {attr_def}"
+                )
+
+            local_defs.add(attr_def)
+            if (value := self.get(attr_def.id)) is not None:
+                success[attr] = attr_def.type(value)
+
+        if remaining:
+            remote_success, remote_failure = await super().read_attributes(
+                remaining,
+                allow_cache=allow_cache,
+                only_cache=only_cache,
+                manufacturer=manufacturer,
+                **kwargs,
+            )
+            success.update(remote_success)
+            failure.update(remote_failure)
+
+        return success, failure
+
+    def is_attribute_unsupported(
+        self, attr: int | str | foundation.ZCLAttributeDef
+    ) -> bool:
+        """Report local quirk-defined attributes as supported."""
+        try:
+            if self.find_attribute(attr).id in self.LOCAL_ATTRIBUTES:
+                return False
+        except KeyError:
+            pass
+        return super().is_attribute_unsupported(attr)
+
+    async def write_attributes(
+        self,
+        attributes: dict[str | int | foundation.ZCLAttributeDef, Any],
+        **kwargs,
+    ) -> list[list[foundation.WriteAttributesStatusRecord]]:
+        """Translate sensor mode and external temperature writes into 0xFFF2 frames."""
+        result: list[list[foundation.WriteAttributesStatusRecord]] = []
+        remaining: dict[str | int | foundation.ZCLAttributeDef, Any] = {}
+        update_cache = kwargs.pop("update_cache", True)
+
+        for attr, value in attributes.items():
+            try:
+                attr_def = self.find_attribute(attr)
+            except KeyError:
+                remaining[attr] = value
+                continue
+
+            if attr_def.id == SENSOR:
+                is_external = bool(int(value))
+                frame1, frame2 = self._build_sensor_mode_frames(
+                    is_external, self.endpoint.device.ieee, int(time.time())
+                )
+                res1 = await super().write_attributes(
+                    {SENSOR_LINK: frame1}, update_cache=False, **kwargs
+                )
+                if not _write_succeeded(res1):
+                    result += res1
+                    continue
+                res2 = await super().write_attributes(
+                    {SENSOR_LINK: frame2}, update_cache=False, **kwargs
+                )
+                result += res2
+                if update_cache and _write_succeeded(res2):
+                    mode = SensorMode.External if is_external else SensorMode.Internal
+                    self._update_attribute(SENSOR, mode)
+                    if (
+                        is_external
+                        and (cached_temp := self.get(EXTERNAL_TEMPERATURE)) is not None
+                    ):
+                        temp_frame = self._build_external_temp_frame(int(cached_temp))
+                        await super().write_attributes(
+                            {SENSOR_LINK: temp_frame}, update_cache=False, **kwargs
+                        )
+            elif attr_def.id == EXTERNAL_TEMPERATURE:
+                clamped = max(
+                    MIN_EXTERNAL_TEMP_CENTIDEGREES,
+                    min(MAX_EXTERNAL_TEMP_CENTIDEGREES, round(float(value))),
+                )
+                if self.get(SENSOR) == SensorMode.Internal:
+                    # Cache locally while in internal sensor mode; pushed automatically
+                    # when switching back to External (matching Z2M behavior).
+                    if update_cache:
+                        self._update_attribute(EXTERNAL_TEMPERATURE, clamped)
+                    result.append(
+                        [
+                            foundation.WriteAttributesStatusRecord(
+                                status=foundation.Status.SUCCESS,
+                                attrid=EXTERNAL_TEMPERATURE,
+                            )
+                        ]
+                    )
+                    continue
+                frame = self._build_external_temp_frame(clamped)
+                res = await super().write_attributes(
+                    {SENSOR_LINK: frame}, update_cache=False, **kwargs
+                )
+                result += res
+                if update_cache and _write_succeeded(res):
+                    self._update_attribute(EXTERNAL_TEMPERATURE, clamped)
+            else:
+                remaining[attr] = value
+
+        if remaining:
+            result += await super().write_attributes(
+                remaining, update_cache=update_cache, **kwargs
+            )
+        return result
 
     def _update_attribute(self, attrid, value):
         self.debug("Updating attribute on Xiaomi cluster %s with %s", attrid, value)
@@ -514,6 +773,9 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
             self.endpoint.thermostat.update_attribute(
                 ZCL_SYSTEM_MODE, XIAOMI_SYSTEM_MODE_MAP[value]
             )
+        elif attrid == SENSOR:
+            # Device reports 0=internal, 1 or 2=external
+            value = SensorMode.External if value else SensorMode.Internal
         super()._update_attribute(attrid, value)
         if attrid == FIRMWARE_VERSION and Ota.cluster_id in self.endpoint.out_clusters:
             self.endpoint.out_clusters[Ota.cluster_id].update_attribute(
@@ -664,15 +926,6 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
         translation_key="calibrated",
         fallback_name="Calibrated",
     )
-    .binary_sensor(
-        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.sensor.name,
-        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
-        entity_type=EntityType.DIAGNOSTIC,
-        attribute_converter=bool,
-        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-sensor",
-        translation_key="external_sensor",
-        fallback_name="External sensor",
-    )
     .enum(
         attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.preset.name,
         enum_class=Preset,
@@ -680,6 +933,14 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
         unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-preset",
         translation_key="preset",
         fallback_name="Preset",
+    )
+    .enum(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.sensor.name,
+        enum_class=SensorMode,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-sensor",
+        translation_key="sensor_mode",
+        fallback_name="Sensor mode",
     )
     .number(
         attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.away_preset_temperature.name,
@@ -693,6 +954,19 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
         unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-away_preset_temperature",
         translation_key="away_preset_temperature",
         fallback_name="Away preset temperature",
+    )
+    .number(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.external_temperature.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        min_value=0.0,
+        max_value=55.0,
+        step=0.1,
+        unit=UnitOfTemperature.CELSIUS,
+        multiplier=0.01,
+        mode="box",
+        device_class=NumberDeviceClass.TEMPERATURE,
+        translation_key="external_temperature",
+        fallback_name="External temperature",
     )
     .add_to_registry()
 )

@@ -12,6 +12,7 @@ import zigpy.device
 from zigpy.profiles import zha
 import zigpy.types as t
 from zigpy.zcl import (
+    AttributeCacheRow,
     AttributeReportedEvent,
     AttributeUpdatedEvent,
     Cluster,
@@ -1942,6 +1943,232 @@ async def test_xiaomi_e1_thermostat_ota_file_version_override(
 
     assert ota_cluster.last_query_cmd is not None
     assert ota_cluster.last_query_cmd.current_file_version == real_version
+
+
+TRV_E1_IEEE = t.EUI64.convert("54:ef:44:10:00:e7:cf:42")
+TRV_E1_TIMESTAMP = 0x67000000
+
+# Exact frames produced by zigbee2mqtt's lumi_trv converter for TRV_E1_IEEE and TRV_E1_TIMESTAMP
+TRV_E1_LINK_FRAMES = [
+    "aa713144125e02412e670000003d0454ef441000e7cf4200158d00019d1b98"
+    "00010055130a0200006404cec2b6c80000000000013d6465",
+    "aa713444135a024131670000003d0554ef441000e7cf4200158d00019d1b98"
+    "080007fd160a020ac9e8b1b8d4dacfdfc0eb0000000000013d0465",
+]
+TRV_E1_UNLINK_FRAMES = [
+    "aa711d44127204411a670000003d0554ef441000e7cf42000000000000000000000000",
+    "aa711d44137104411a670000003d0454ef441000e7cf42000000000000000000000000",
+]
+
+
+def _extract_fff2_frames(write_mock) -> list[str]:
+    """Return hex strings of all 0xFFF2 payloads sent to _write_attributes."""
+    frames = []
+    for call in write_mock.mock_calls:
+        assert call.kwargs["manufacturer"] == 0x115F
+        for record in call.args[0]:
+            assert record.attrid == 0xFFF2
+            frames.append(bytes(record.value.value).hex())
+    return frames
+
+
+async def test_xiaomi_e1_thermostat_external_sensor_mode(zigpy_device_from_v2_quirk):
+    """Test switching Aqara E1 TRV between external and internal sensor modes."""
+    device = zigpy_device_from_v2_quirk(LUMI, "lumi.airrtc.agl001", ieee=TRV_E1_IEEE)
+    opple_cluster = device.endpoints[1].opple_cluster
+    sensor_mode_enum = zhaquirks.xiaomi.aqara.thermostat_agl001.SensorMode
+
+    success = [[foundation.WriteAttributesStatusRecord(foundation.Status.SUCCESS)]]
+    with (
+        mock.patch.object(
+            opple_cluster, "_write_attributes", mock.AsyncMock(return_value=success)
+        ) as write_mock,
+        mock.patch(
+            "zhaquirks.xiaomi.aqara.thermostat_agl001.time.time",
+            return_value=TRV_E1_TIMESTAMP,
+        ),
+    ):
+        await opple_cluster.write_attributes({"sensor": sensor_mode_enum.External})
+        assert _extract_fff2_frames(write_mock) == TRV_E1_LINK_FRAMES
+        assert opple_cluster.get("sensor") == sensor_mode_enum.External
+
+        write_mock.reset_mock()
+        await opple_cluster.write_attributes({"sensor": sensor_mode_enum.Internal})
+        assert _extract_fff2_frames(write_mock) == TRV_E1_UNLINK_FRAMES
+        assert opple_cluster.get("sensor") == sensor_mode_enum.Internal
+
+        # Device reports 2 as external too
+        opple_cluster.update_attribute(opple_cluster.AttributeDefs.sensor.id, 2)
+        assert opple_cluster.get("sensor") == sensor_mode_enum.External
+
+        # If the first link frame fails, the second frame is not sent and cache stays intact
+        write_mock.reset_mock()
+        write_mock.return_value = [
+            [
+                foundation.WriteAttributesStatusRecord(
+                    foundation.Status.FAILURE,
+                    opple_cluster.AttributeDefs.sensor_link.id,
+                )
+            ]
+        ]
+        result = await opple_cluster.write_attributes(
+            {"sensor": sensor_mode_enum.Internal}
+        )
+        assert write_mock.call_count == 1
+        assert result[0][0].status == foundation.Status.FAILURE
+        assert opple_cluster.get("sensor") == sensor_mode_enum.External
+
+
+@pytest.mark.parametrize(
+    "temp_centidegrees, expected_float_hex, expected_cached",
+    [
+        (2400, "45160000", 2400),
+        (2000, "44fa0000", 2000),
+        (2030, "44fdc000", 2030),
+        (2500, "451c4000", 2500),
+        (0, "00000000", 0),
+        (-500, "00000000", 0),
+        (5500, "45abe000", 5500),
+        (6000, "45abe000", 5500),
+    ],
+)
+async def test_xiaomi_e1_thermostat_external_temperature(
+    zigpy_device_from_v2_quirk,
+    temp_centidegrees,
+    expected_float_hex,
+    expected_cached,
+):
+    """Test Aqara E1 TRV external temperature 0xFFF2 encoding and clamping."""
+    device = zigpy_device_from_v2_quirk(LUMI, "lumi.airrtc.agl001", ieee=TRV_E1_IEEE)
+    opple_cluster = device.endpoints[1].opple_cluster
+    expected_frame = f"aa711344127c05411000158d00019d1b9800010055{expected_float_hex}"
+
+    success = [[foundation.WriteAttributesStatusRecord(foundation.Status.SUCCESS)]]
+    with mock.patch.object(
+        opple_cluster, "_write_attributes", mock.AsyncMock(return_value=success)
+    ) as write_mock:
+        await opple_cluster.write_attributes(
+            {"external_temperature": temp_centidegrees}
+        )
+        assert _extract_fff2_frames(write_mock) == [expected_frame]
+        assert opple_cluster.get("external_temperature") == expected_cached
+        # Raw 0xFFF2 frames are not persisted into the attribute cache
+        assert opple_cluster.get("sensor_link") is None
+
+        # Repeated write produces identical payload (no mutation of byte constants)
+        write_mock.reset_mock()
+        await opple_cluster.write_attributes(
+            {opple_cluster.AttributeDefs.external_temperature.id: temp_centidegrees}
+        )
+        assert _extract_fff2_frames(write_mock) == [expected_frame]
+
+        # Local read returns cached value without hitting the wire
+        with mock.patch.object(
+            opple_cluster, "_read_attributes", mock.AsyncMock()
+        ) as read_mock:
+            succ, fail = await opple_cluster.read_attributes(["external_temperature"])
+            assert read_mock.call_count == 0
+            assert succ == {"external_temperature": expected_cached}
+            assert fail == {}
+
+
+async def test_xiaomi_e1_thermostat_external_temp_internal_mode_and_persistence(
+    zigpy_device_from_v2_quirk,
+):
+    """Test internal-mode caching, non-unsupported local reads, and DB cache reload."""
+    device = zigpy_device_from_v2_quirk(LUMI, "lumi.airrtc.agl001", ieee=TRV_E1_IEEE)
+    opple_cluster = device.endpoints[1].opple_cluster
+    sensor_mode_enum = zhaquirks.xiaomi.aqara.thermostat_agl001.SensorMode
+    attr_defs = opple_cluster.AttributeDefs
+
+    # Uncached local attributes are omitted from read results (never marked unsupported)
+    with mock.patch.object(
+        opple_cluster, "_read_attributes", mock.AsyncMock()
+    ) as read_mock:
+        succ, fail = await opple_cluster.read_attributes(
+            [attr_defs.external_temperature.name]
+        )
+        assert read_mock.call_count == 0
+        assert succ == {}
+        assert fail == {}
+        assert not opple_cluster.is_attribute_unsupported(
+            attr_defs.external_temperature.name
+        )
+
+    # In Internal mode, external_temperature caches locally without sending 0xFFF2,
+    # then pushes automatically when switching to External.
+    success = [[foundation.WriteAttributesStatusRecord(foundation.Status.SUCCESS)]]
+    with (
+        mock.patch.object(
+            opple_cluster, "_write_attributes", mock.AsyncMock(return_value=success)
+        ) as write_mock,
+        mock.patch(
+            "zhaquirks.xiaomi.aqara.thermostat_agl001.time.time",
+            return_value=TRV_E1_TIMESTAMP,
+        ),
+    ):
+        opple_cluster.update_attribute(attr_defs.sensor.id, sensor_mode_enum.Internal)
+        res = await opple_cluster.write_attributes(
+            {attr_defs.external_temperature.name: 2150}
+        )
+        assert write_mock.call_count == 0
+        assert res[0][0].status == foundation.Status.SUCCESS
+        assert opple_cluster.get(attr_defs.external_temperature.name) == 2150
+
+        await opple_cluster.write_attributes(
+            {attr_defs.sensor.name: sensor_mode_enum.External}
+        )
+        assert _extract_fff2_frames(write_mock) == [
+            *TRV_E1_LINK_FRAMES,
+            "aa711344127c05411000158d00019d1b980001005545066000",
+        ]
+
+    # Verify zigpy reloads persisted local attributes from zigbee.db (manufacturer_code=0x115F)
+    opple_cluster._attr_cache.clear()
+    rows = [
+        AttributeCacheRow(
+            ieee=TRV_E1_IEEE,
+            endpoint_id=1,
+            cluster_type=ClusterType.Server,
+            cluster_id=opple_cluster.cluster_id,
+            attr_id=attr_defs.external_temperature.id,
+            manufacturer_code=0x115F,
+            status=foundation.Status.SUCCESS,
+            value=2310,
+            data_type=None,
+            last_updated=TRV_E1_TIMESTAMP,
+        ),
+    ]
+    device.load_attribute_cache(rows, migrate=True)
+    assert opple_cluster.get(attr_defs.external_temperature.name) == 2310
+
+
+async def test_xiaomi_e1_thermostat_external_mode_pushes_cached_temp(
+    zigpy_device_from_v2_quirk,
+):
+    """Switching to external mode pushes any previously cached external temperature."""
+    device = zigpy_device_from_v2_quirk(LUMI, "lumi.airrtc.agl001", ieee=TRV_E1_IEEE)
+    opple_cluster = device.endpoints[1].opple_cluster
+    sensor_mode_enum = zhaquirks.xiaomi.aqara.thermostat_agl001.SensorMode
+
+    success = [[foundation.WriteAttributesStatusRecord(foundation.Status.SUCCESS)]]
+    with (
+        mock.patch.object(
+            opple_cluster, "_write_attributes", mock.AsyncMock(return_value=success)
+        ) as write_mock,
+        mock.patch(
+            "zhaquirks.xiaomi.aqara.thermostat_agl001.time.time",
+            return_value=TRV_E1_TIMESTAMP,
+        ),
+    ):
+        opple_cluster.update_attribute(
+            opple_cluster.AttributeDefs.external_temperature.id, 2150
+        )
+        await opple_cluster.write_attributes({"sensor": sensor_mode_enum.External})
+        assert _extract_fff2_frames(write_mock) == [
+            *TRV_E1_LINK_FRAMES,
+            "aa711344127c05411000158d00019d1b980001005545066000",
+        ]
 
 
 @pytest.mark.parametrize(
