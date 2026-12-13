@@ -1,57 +1,64 @@
-"""Aqara E1 Radiator Thermostat Quirk."""
+"""Aqara E1 Radiator Thermostat (lumi.airrtc.agl001 / SRTS-A01) Quirk."""
 
 from __future__ import annotations
 
-from functools import reduce
 import math
 import struct
 from typing import Any, Final
 
-from zigpy.profiles import zha
+from zha.application.platforms.binary_sensor import (
+    AqaraThermostatCalibrated,
+    AqaraThermostatExternalSensor,
+    AqaraThermostatValveAlarm,
+    AqaraThermostatWindowOpen,
+)
+from zha.application.platforms.number import AqaraThermostatAwayTemp
+from zha.application.platforms.select import AqaraThermostatPreset
+from zha.application.platforms.switch import (
+    AqaraThermostatChildLock,
+    AqaraThermostatValveDetection,
+    AqaraThermostatWindowDetection,
+)
 import zigpy.types as t
-from zigpy.zcl import foundation
-from zigpy.zcl.clusters.general import Basic, Identify, Ota, Time
+from zigpy.zcl import ClusterType, foundation
+from zigpy.zcl.clusters.general import Ota
 from zigpy.zcl.clusters.hvac import Thermostat
 from zigpy.zcl.foundation import ZCLAttributeDef
 
+from zhaquirks.builder import (
+    BinarySensorDeviceClass,
+    EntityFilter,
+    EntityType,
+    NumberDeviceClass,
+    QuirkBuilder,
+    UnitOfTemperature,
+)
 from zhaquirks.clusters import CustomCluster
-from zhaquirks.const import (
-    DEVICE_TYPE,
-    ENDPOINTS,
-    INPUT_CLUSTERS,
-    MODELS_INFO,
-    OUTPUT_CLUSTERS,
-    PROFILE_ID,
-)
-from zhaquirks.xiaomi import (
-    LUMI,
-    XiaomiAqaraE1Cluster,
-    XiaomiCustomDevice,
-    XiaomiPowerConfiguration,
-)
+from zhaquirks.xiaomi import LUMI, XiaomiAqaraE1Cluster, XiaomiPowerConfiguration
 
-ZCL_SYSTEM_MODE = Thermostat.attributes_by_name["system_mode"].id
+XIAOMI_MANUFACTURER_CODE = 0x115F
+
+ZCL_SYSTEM_MODE = Thermostat.AttributeDefs.system_mode.id
 
 XIAOMI_SYSTEM_MODE_MAP = {
     0: Thermostat.SystemMode.Off,
     1: Thermostat.SystemMode.Heat,
 }
 
+CALIBRATE = 0x0270
 SYSTEM_MODE = 0x0271
 PRESET = 0x0272
 WINDOW_DETECTION = 0x0273
 VALVE_DETECTION = 0x0274
 VALVE_ALARM = 0x0275
+SCHEDULE_SETTINGS = 0x0276
 CHILD_LOCK = 0x0277
 AWAY_PRESET_TEMPERATURE = 0x0279
 WINDOW_OPEN = 0x027A
 CALIBRATED = 0x027B
 SCHEDULE = 0x027D
-SCHEDULE_SETTINGS = 0x0276
 SENSOR = 0x027E
 BATTERY_PERCENTAGE = 0x040A
-
-XIAOMI_CLUSTER_ID = 0xFCC0
 
 DAYS_MAP = {
     "mon": 0x02,
@@ -65,14 +72,22 @@ DAYS_MAP = {
 NEXT_DAY_FLAG = 1 << 15
 
 
+class Preset(t.enum8):
+    """Aqara E1 TRV operating preset."""
+
+    Manual = 0x00
+    Auto = 0x01
+    Away = 0x02
+
+
 class ThermostatCluster(CustomCluster, Thermostat):
     """Thermostat cluster."""
 
     # remove cooling mode
     _CONSTANT_ATTRIBUTES = {
-        Thermostat.attributes_by_name[
-            "ctrl_sequence_of_oper"
-        ].id: Thermostat.ControlSequenceOfOperation.Heating_Only
+        Thermostat.AttributeDefs.ctrl_sequence_of_oper.id: (
+            Thermostat.ControlSequenceOfOperation.Heating_Only
+        )
     }
 
     async def read_attributes(
@@ -256,19 +271,17 @@ class ScheduleSettings(t.LVBytes):
     def __new__(cls, value):
         """Create ScheduleSettings object from bytes or string."""
         day_selection = None
-        events = [None] * 4
+        events: list[ScheduleEvent] = []
         if isinstance(value, bytes):
             ScheduleSettings._verify_buffer_len(value)
             ScheduleSettings._verify_magic_byte(value)
             day_selection = ScheduleSettings._read_day_selection(value)
-            for i in range(4):
-                events[i] = ScheduleSettings._read_event(value, i)
+            events = [ScheduleSettings._read_event(value, i) for i in range(4)]
         elif isinstance(value, str):
             groups = value.split("|")
             ScheduleSettings._verify_string(groups)
             day_selection = ScheduleSettings._read_day_selection(groups[0])
-            for i in range(4):
-                events[i] = ScheduleSettings._read_event(groups[i + 1], i)
+            events = [ScheduleSettings._read_event(groups[i + 1], i) for i in range(4)]
         else:
             raise TypeError(
                 f"Cannot create ScheduleSettings object from type: {type(value)}"
@@ -335,8 +348,7 @@ class ScheduleSettings(t.LVBytes):
         if isinstance(value, bytes):
             event_buf = value[2 + index * 6 : 8 + index * 6]
             return ScheduleEvent(event_buf)
-        elif isinstance(value, str):
-            return ScheduleEvent(value)
+        return ScheduleEvent(value)
 
     @staticmethod
     def _verify_event_durations(events):
@@ -352,7 +364,7 @@ class ScheduleSettings(t.LVBytes):
             prev_time = event.get_time()
         if any(d < 60 for d in durations):
             raise ValueError("The individual times must be at least 1 hour apart")
-        if reduce((lambda x, y: x + y), durations) > full_day:
+        if sum(durations) > full_day:
             raise ValueError("The start and end times must be at most 24 hours apart")
 
     @staticmethod
@@ -365,9 +377,7 @@ class ScheduleSettings(t.LVBytes):
     def __str__(self):
         """Return ScheduleSettings as string."""
         day_selection = ScheduleSettings._read_day_selection(self)
-        events = [None] * 4
-        for i in range(4):
-            events[i] = ScheduleSettings._read_event(self, i)
+        events = [ScheduleSettings._read_event(self, i) for i in range(4)]
         result = ",".join(day_selection)
         for e in events:
             result += f"|{e}"
@@ -380,44 +390,80 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
     class AttributeDefs(XiaomiAqaraE1Cluster.AttributeDefs):
         """Attribute definitions."""
 
+        calibrate: Final = ZCLAttributeDef(
+            id=CALIBRATE,
+            type=t.uint8_t,
+            access="w",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
         system_mode: Final = ZCLAttributeDef(
-            id=SYSTEM_MODE, type=t.uint8_t, is_manufacturer_specific=True
+            id=SYSTEM_MODE,
+            type=t.uint8_t,
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
         preset: Final = ZCLAttributeDef(
-            id=PRESET, type=t.uint8_t, is_manufacturer_specific=True
+            id=PRESET,
+            type=t.uint8_t,
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
         window_detection: Final = ZCLAttributeDef(
-            id=WINDOW_DETECTION, type=t.uint8_t, is_manufacturer_specific=True
+            id=WINDOW_DETECTION,
+            type=t.uint8_t,
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
         valve_detection: Final = ZCLAttributeDef(
-            id=VALVE_DETECTION, type=t.uint8_t, is_manufacturer_specific=True
+            id=VALVE_DETECTION,
+            type=t.uint8_t,
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
         valve_alarm: Final = ZCLAttributeDef(
-            id=VALVE_ALARM, type=t.uint8_t, is_manufacturer_specific=True
-        )
-        child_lock: Final = ZCLAttributeDef(
-            id=CHILD_LOCK, type=t.uint8_t, is_manufacturer_specific=True
-        )
-        away_preset_temperature: Final = ZCLAttributeDef(
-            id=AWAY_PRESET_TEMPERATURE, type=t.uint32_t, is_manufacturer_specific=True
-        )
-        window_open: Final = ZCLAttributeDef(
-            id=WINDOW_OPEN, type=t.uint8_t, is_manufacturer_specific=True
-        )
-        calibrated: Final = ZCLAttributeDef(
-            id=CALIBRATED, type=t.uint8_t, is_manufacturer_specific=True
-        )
-        schedule: Final = ZCLAttributeDef(
-            id=SCHEDULE, type=t.uint8_t, is_manufacturer_specific=True
+            id=VALVE_ALARM,
+            type=t.uint32_t,
+            access="rp",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
         schedule_settings: Final = ZCLAttributeDef(
-            id=SCHEDULE_SETTINGS, type=ScheduleSettings, is_manufacturer_specific=True
+            id=SCHEDULE_SETTINGS,
+            type=ScheduleSettings,
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
+        child_lock: Final = ZCLAttributeDef(
+            id=CHILD_LOCK,
+            type=t.uint8_t,
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
+        away_preset_temperature: Final = ZCLAttributeDef(
+            id=AWAY_PRESET_TEMPERATURE,
+            type=t.uint32_t,
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
+        window_open: Final = ZCLAttributeDef(
+            id=WINDOW_OPEN,
+            type=t.uint8_t,
+            access="rp",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
+        calibrated: Final = ZCLAttributeDef(
+            id=CALIBRATED,
+            type=t.uint8_t,
+            access="rp",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
+        schedule: Final = ZCLAttributeDef(
+            id=SCHEDULE,
+            type=t.uint8_t,
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
         sensor: Final = ZCLAttributeDef(
-            id=SENSOR, type=t.uint8_t, is_manufacturer_specific=True
+            id=SENSOR,
+            type=t.uint8_t,
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
         battery_percentage: Final = ZCLAttributeDef(
-            id=BATTERY_PERCENTAGE, type=t.uint8_t, is_manufacturer_specific=True
+            id=BATTERY_PERCENTAGE,
+            type=t.uint8_t,
+            access="rp",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
 
     def _update_attribute(self, attrid, value):
@@ -432,53 +478,101 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
         super()._update_attribute(attrid, value)
 
 
-class AGL001(XiaomiCustomDevice):
-    """Aqara E1 Radiator Thermostat (AGL001) Device."""
-
-    signature = {
-        # <SimpleDescriptor endpoint=1 profile=260 device_type=769
-        # device_version=1
-        # input_clusters=[0, 1, 3, 513, 64704]
-        # output_clusters=[3, 513, 64704]>
-        MODELS_INFO: [(LUMI, "lumi.airrtc.agl001")],
-        ENDPOINTS: {
-            1: {
-                PROFILE_ID: zha.PROFILE_ID,
-                DEVICE_TYPE: zha.DeviceType.THERMOSTAT,
-                INPUT_CLUSTERS: [
-                    Basic.cluster_id,
-                    Identify.cluster_id,
-                    Thermostat.cluster_id,
-                    Time.cluster_id,
-                    XiaomiPowerConfiguration.cluster_id,
-                    AqaraThermostatSpecificCluster.cluster_id,
-                ],
-                OUTPUT_CLUSTERS: [
-                    Identify.cluster_id,
-                    Thermostat.cluster_id,
-                    AqaraThermostatSpecificCluster.cluster_id,
-                ],
-            }
-        },
-    }
-
-    replacement = {
-        ENDPOINTS: {
-            1: {
-                INPUT_CLUSTERS: [
-                    Basic.cluster_id,
-                    Identify.cluster_id,
-                    ThermostatCluster,
-                    Time.cluster_id,
-                    XiaomiPowerConfiguration,
-                    AqaraThermostatSpecificCluster,
-                ],
-                OUTPUT_CLUSTERS: [
-                    Identify.cluster_id,
-                    ThermostatCluster,
-                    AqaraThermostatSpecificCluster,
-                    Ota.cluster_id,
-                ],
-            }
-        }
-    }
+(
+    QuirkBuilder(LUMI, "lumi.airrtc.agl001")
+    .replaces(ThermostatCluster)
+    .replaces(XiaomiPowerConfiguration)
+    .replaces(AqaraThermostatSpecificCluster)
+    .replaces(Ota, cluster_type=ClusterType.Client)
+    # Remove legacy ZHA-hardcoded entities for this model so the v2 entities below
+    # take over their exact unique IDs without creating duplicates. Once
+    # zigpy/zha#621 removes these legacy classes from ZHA, drop these filters.
+    .removes_entity(
+        EntityFilter(entity_cls=AqaraThermostatChildLock),
+        EntityFilter(entity_cls=AqaraThermostatWindowDetection),
+        EntityFilter(entity_cls=AqaraThermostatValveDetection),
+        EntityFilter(entity_cls=AqaraThermostatWindowOpen),
+        EntityFilter(entity_cls=AqaraThermostatValveAlarm),
+        EntityFilter(entity_cls=AqaraThermostatCalibrated),
+        EntityFilter(entity_cls=AqaraThermostatExternalSensor),
+        EntityFilter(entity_cls=AqaraThermostatPreset),
+        EntityFilter(entity_cls=AqaraThermostatAwayTemp),
+    )
+    .switch(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.child_lock.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-child_lock",
+        translation_key="child_lock",
+        fallback_name="Child lock",
+    )
+    .switch(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.window_detection.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-window_detection",
+        translation_key="window_detection",
+        fallback_name="Open window detection",
+    )
+    .switch(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.valve_detection.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-valve_detection",
+        translation_key="valve_detection",
+        fallback_name="Valve detection",
+    )
+    .binary_sensor(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.valve_alarm.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        device_class=BinarySensorDeviceClass.PROBLEM,
+        attribute_converter=bool,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-valve_alarm",
+        translation_key="valve_alarm",
+        fallback_name="Valve alarm",
+    )
+    .binary_sensor(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.window_open.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        device_class=BinarySensorDeviceClass.WINDOW,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-window_open",
+        translation_key="window_open",
+        fallback_name="Window open",
+    )
+    .binary_sensor(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.calibrated.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        entity_type=EntityType.DIAGNOSTIC,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-calibrated",
+        translation_key="calibrated",
+        fallback_name="Calibrated",
+    )
+    .binary_sensor(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.sensor.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        entity_type=EntityType.DIAGNOSTIC,
+        attribute_converter=bool,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-sensor",
+        translation_key="external_sensor",
+        fallback_name="External sensor",
+    )
+    .enum(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.preset.name,
+        enum_class=Preset,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-preset",
+        translation_key="preset",
+        fallback_name="Preset",
+    )
+    .number(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.away_preset_temperature.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        min_value=5,
+        max_value=30,
+        step=0.5,
+        unit=UnitOfTemperature.CELSIUS,
+        multiplier=0.01,
+        device_class=NumberDeviceClass.TEMPERATURE,
+        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-away_preset_temperature",
+        translation_key="away_preset_temperature",
+        fallback_name="Away preset temperature",
+    )
+    .add_to_registry()
+)
