@@ -8,6 +8,9 @@ from typing import Any
 from unittest import mock
 
 import pytest
+from zha.application import Platform
+from zha.application.platforms.climate.const import HVACMode, Preset as ClimatePreset
+from zha.quirks import DEVICE_REGISTRY
 import zigpy.device
 from zigpy.profiles import zha
 import zigpy.types as t
@@ -43,8 +46,10 @@ from zigpy.zcl.clusters.measurement import (
 from zigpy.zcl.clusters.security import IasZone
 from zigpy.zcl.clusters.smartenergy import Metering
 from zigpy.zcl.foundation import Attribute, DataTypeId, TypeValue
+import zigpy.zdo.types as zdo_t
 
 from tests.common import ZCL_OCC_ATTR_RPT_OCC, ClusterListener
+from tests.zha_helpers import _patch_cluster, zha_gateway
 import zhaquirks
 from zhaquirks.const import (
     ATTR_ID,
@@ -1998,18 +2003,13 @@ async def test_xiaomi_e1_thermostat_external_sensor_mode(zigpy_device_from_v2_qu
         assert opple_cluster.get("sensor") == sensor_mode_enum.Internal
 
         # Device reports 2 as external too
-        opple_cluster.update_attribute(opple_cluster.AttributeDefs.sensor.id, 2)
+        opple_cluster.update_attribute(0x027E, 2)
         assert opple_cluster.get("sensor") == sensor_mode_enum.External
 
         # If the first link frame fails, the second frame is not sent and cache stays intact
         write_mock.reset_mock()
         write_mock.return_value = [
-            [
-                foundation.WriteAttributesStatusRecord(
-                    foundation.Status.FAILURE,
-                    opple_cluster.AttributeDefs.sensor_link.id,
-                )
-            ]
+            [foundation.WriteAttributesStatusRecord(foundation.Status.FAILURE, 0xFFF2)]
         ]
         result = await opple_cluster.write_attributes(
             {"sensor": sensor_mode_enum.Internal}
@@ -2191,9 +2191,7 @@ async def test_xiaomi_e1_thermostat_external_mode_pushes_cached_temp(
             return_value=TRV_E1_TIMESTAMP,
         ),
     ):
-        opple_cluster.update_attribute(
-            opple_cluster.AttributeDefs.external_temperature.id, 2150
-        )
+        opple_cluster.update_attribute(0x1392, 2150)
         await opple_cluster.write_attributes({"sensor": sensor_mode_enum.External})
         assert _extract_fff2_frames(write_mock) == [
             *TRV_E1_LINK_FRAMES,
@@ -2243,6 +2241,130 @@ async def test_xiaomi_e1_thermostat_heartbeat_parsing(zigpy_device_from_v2_quirk
     opple_cluster.update_attribute(opple_cluster.AttributeDefs.preset.id, 3)
     assert opple_cluster.get("setup") is True
     assert opple_cluster.get("preset") == 0
+
+
+async def test_xiaomi_e1_thermostat_zha_gateway_end_to_end():
+    """Verify end-to-end AqaraThermostat, OTA version override, and external temp behavior."""
+    async with zha_gateway() as gateway:
+        raw_device = zigpy.device.Device(
+            application=gateway.application_controller,
+            ieee=TRV_E1_IEEE,
+            nwk=0x1234,
+        )
+        raw_device.manufacturer = LUMI
+        raw_device.model = "lumi.airrtc.agl001"
+        raw_device.node_desc = zdo_t.NodeDescriptor(
+            logical_type=zdo_t.LogicalType.EndDevice,
+            manufacturer_code=0x115F,
+        )
+        ep = raw_device.add_endpoint(1)
+        ep.profile_id = zha.PROFILE_ID
+        ep.device_type = zha.DeviceType.THERMOSTAT
+        for cid in (0x0000, 0x0001, 0x0003, 0x000A, 0x0201, 0xFCC0):
+            ep.add_input_cluster(cid)
+        for cid in (0x0003, 0x0201, 0xFCC0):
+            ep.add_output_cluster(cid)
+
+        device = DEVICE_REGISTRY.resolve(raw_device)
+        ep = device.endpoints[1]
+        ep.request = mock.AsyncMock(return_value=[0])
+
+        for cluster in (*ep.in_clusters.values(), *ep.out_clusters.values()):
+            _patch_cluster(cluster, {})
+
+        opple_defs = ep.opple_cluster.AttributeDefs
+        thermostat_defs = Thermostat.AttributeDefs
+
+        # Seed cached real firmware version (0x0a1e) and wrong OTA version (0x1e)
+        ep.opple_cluster.update_attribute(opple_defs.firmware_version.id, 0x00000A1E)
+        ep.out_clusters[Ota.cluster_id].update_attribute(
+            Ota.AttributeDefs.current_file_version.id, 0x0000001E
+        )
+
+        gateway.application_controller.devices[device.ieee] = device
+        await gateway.async_device_initialized(device)
+        await gateway.async_block_till_done()
+
+        zha_device = gateway.get_device(device.ieee)
+        entities = {
+            (entity.PLATFORM, entity.unique_id): entity
+            for entity in zha_device.platform_entities.values()
+        }
+
+        ieee_str = str(TRV_E1_IEEE)
+
+        # Verify OTA update entity sees the corrected 0x00000a1e firmware version
+        update_entity = entities[(Platform.UPDATE, f"{ieee_str}-1-25-firmware_update")]
+        assert update_entity.installed_version == "0x00000a1e"
+
+        # Verify AqaraThermostat HVAC mode, native presets, and away setpoint behavior
+        climate_entity = entities[(Platform.CLIMATE, f"{ieee_str}-1")]
+        assert climate_entity.preset_modes == [
+            ClimatePreset.NONE,
+            ClimatePreset.AWAY,
+            ClimatePreset.SCHEDULE,
+        ]
+        assert climate_entity.preset_mode == ClimatePreset.NONE
+
+        ext_temp_number = entities[
+            (Platform.NUMBER, f"{ieee_str}-1-external_temperature")
+        ]
+        success = [[foundation.WriteAttributesStatusRecord(foundation.Status.SUCCESS)]]
+        with mock.patch.object(
+            ep.opple_cluster, "_write_attributes", mock.AsyncMock(return_value=success)
+        ) as write_mock:
+            await climate_entity.async_set_hvac_mode(HVACMode.OFF)
+            assert climate_entity.hvac_mode == HVACMode.OFF
+            assert (
+                write_mock.mock_calls[-1].args[0][0].attrid == opple_defs.system_mode.id
+            )
+            assert write_mock.mock_calls[-1].args[0][0].value.value == 0
+
+            await climate_entity.async_set_hvac_mode(HVACMode.HEAT)
+            assert climate_entity.hvac_mode == HVACMode.HEAT
+            assert write_mock.mock_calls[-1].args[0][0].value.value == 1
+
+            # Preset changes write 0x0272 on 0xFCC0 and update target_temperature in Away
+            ep.thermostat.update_attribute(
+                thermostat_defs.occupied_heating_setpoint.id, 2200
+            )
+            ep.opple_cluster.update_attribute(
+                opple_defs.away_preset_temperature.id, 1500
+            )
+            assert climate_entity.target_temperature == 22.0
+
+            await climate_entity.async_set_preset_mode(ClimatePreset.AWAY)
+            assert write_mock.mock_calls[-1].args[0][0].attrid == opple_defs.preset.id
+            assert write_mock.mock_calls[-1].args[0][0].value.value == 2
+            assert climate_entity.preset_mode == ClimatePreset.AWAY
+            assert climate_entity.target_temperature == 15.0
+
+            # Adjusting temperature while in Away updates away_preset_temperature
+            await climate_entity.async_set_temperature(temperature=16.5)
+            assert (
+                write_mock.mock_calls[-1].args[0][0].attrid
+                == opple_defs.away_preset_temperature.id
+            )
+            assert write_mock.mock_calls[-1].args[0][0].value.value == 1650
+            assert climate_entity.target_temperature == 16.5
+
+            await climate_entity.async_set_preset_mode(ClimatePreset.SCHEDULE)
+            assert write_mock.mock_calls[-1].args[0][0].attrid == opple_defs.preset.id
+            assert write_mock.mock_calls[-1].args[0][0].value.value == 1
+            assert climate_entity.preset_mode == ClimatePreset.SCHEDULE
+
+            await climate_entity.async_set_preset_mode(ClimatePreset.NONE)
+            assert write_mock.mock_calls[-1].args[0][0].attrid == opple_defs.preset.id
+            assert write_mock.mock_calls[-1].args[0][0].value.value == 0
+            assert climate_entity.preset_mode == ClimatePreset.NONE
+            assert climate_entity.target_temperature == 22.0
+
+            write_mock.reset_mock()
+            await ext_temp_number.async_set_native_value(21.5)
+            assert _extract_fff2_frames(write_mock) == [
+                "aa711344127c05411000158d00019d1b980001005545066000"
+            ]
+            assert ext_temp_number.native_value == 21.5
 
 
 @pytest.mark.parametrize(

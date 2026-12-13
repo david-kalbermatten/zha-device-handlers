@@ -7,11 +7,20 @@ import struct
 import time
 from typing import Any, Final
 
+from zha.application.helpers import write_attributes_safe
+from zha.application.platforms import AttrConfig, ClusterConfig
 from zha.application.platforms.binary_sensor import (
     AqaraThermostatCalibrated,
     AqaraThermostatExternalSensor,
     AqaraThermostatValveAlarm,
     AqaraThermostatWindowOpen,
+)
+from zha.application.platforms.climate import Thermostat as ZhaThermostat
+from zha.application.platforms.climate.const import (
+    ZCL_TEMP,
+    ClimateEntityFeature,
+    HVACMode,
+    Preset as ClimatePreset,
 )
 from zha.application.platforms.number import AqaraThermostatAwayTemp
 from zha.application.platforms.select import AqaraThermostatPreset
@@ -26,6 +35,7 @@ from zigpy.zcl import (
     AttributeReadEvent,
     AttributeReportedEvent,
     AttributeUpdatedEvent,
+    AttributeWrittenEvent,
     ClusterType,
     foundation,
 )
@@ -152,6 +162,17 @@ class Preset(t.enum8):
     Manual = 0x00
     Auto = 0x01
     Away = 0x02
+
+
+AQARA_PRESET_TO_CLIMATE: Final[dict[int, ClimatePreset]] = {
+    Preset.Manual: ClimatePreset.NONE,
+    Preset.Auto: ClimatePreset.SCHEDULE,
+    Preset.Away: ClimatePreset.AWAY,
+}
+CLIMATE_PRESET_TO_AQARA: Final[dict[str, Preset]] = {
+    climate_preset: aqara_preset
+    for aqara_preset, climate_preset in AQARA_PRESET_TO_CLIMATE.items()
+}
 
 
 class SensorMode(t.enum8):
@@ -958,6 +979,115 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
         super().handle_cluster_request(hdr, args, dst_addressing=dst_addressing)
 
 
+class AqaraThermostat(ZhaThermostat):
+    """ZHA Thermostat entity exposing Aqara E1 presets natively on climate."""
+
+    _server_cluster_config = {
+        **ZhaThermostat._server_cluster_config,
+        AqaraThermostatSpecificCluster.cluster_id: ClusterConfig(
+            attributes={
+                AqaraThermostatSpecificCluster.AttributeDefs.preset: AttrConfig(
+                    read_on_startup=True
+                ),
+                AqaraThermostatSpecificCluster.AttributeDefs.away_preset_temperature: AttrConfig(
+                    read_on_startup=True
+                ),
+            }
+        ),
+    }
+
+    def __init__(self, endpoint, device, **kwargs) -> None:
+        """Initialize Aqara E1 thermostat entity."""
+        self._opple_cluster = endpoint.zigpy_endpoint.in_clusters[
+            AqaraThermostatSpecificCluster.cluster_id
+        ]
+        super().__init__(endpoint=endpoint, device=device, **kwargs)
+
+    def recompute_capabilities(self) -> None:
+        """Expose Aqara E1 preset modes on the climate entity."""
+        super().recompute_capabilities()
+        self._presets = [
+            ClimatePreset.NONE,
+            ClimatePreset.AWAY,
+            ClimatePreset.SCHEDULE,
+        ]
+        self._supported_features |= ClimateEntityFeature.PRESET_MODE
+
+    def on_add(self) -> None:
+        """Subscribe to Aqara manufacturer cluster preset/away-temp updates."""
+        super().on_add()
+        for event_type in (
+            AttributeReadEvent,
+            AttributeReportedEvent,
+            AttributeUpdatedEvent,
+            AttributeWrittenEvent,
+        ):
+            self._on_remove_callbacks.append(
+                self._opple_cluster.on_event(
+                    event_type.event_type, self._handle_opple_attribute_updated
+                )
+            )
+
+    def _handle_opple_attribute_updated(
+        self,
+        event: AttributeReadEvent
+        | AttributeReportedEvent
+        | AttributeUpdatedEvent
+        | AttributeWrittenEvent,
+    ) -> None:
+        """Refresh climate state when preset or away temperature changes."""
+        if event.attribute_id in (PRESET, AWAY_PRESET_TEMPERATURE):
+            self.maybe_emit_state_changed_event()
+
+    @property
+    def preset_mode(self) -> str:
+        """Return the current preset mode from the Aqara manufacturer cluster."""
+        raw = self._opple_cluster.get(PRESET)
+        if raw is None:
+            return ClimatePreset.NONE
+        return AQARA_PRESET_TO_CLIMATE.get(int(raw), ClimatePreset.NONE)
+
+    @property
+    def target_temperature(self) -> float | None:
+        """Return away_preset_temperature while in Away preset, else heating setpoint."""
+        if self.hvac_mode == HVACMode.HEAT and self.preset_mode == ClimatePreset.AWAY:
+            away_temp = self._opple_cluster.get(AWAY_PRESET_TEMPERATURE)
+            if away_temp is not None:
+                return round(away_temp / ZCL_TEMP, 1)
+            return (
+                round(self._occupied_heating_setpoint / ZCL_TEMP, 1)
+                if self._occupied_heating_setpoint is not None
+                else None
+            )
+        return super().target_temperature
+
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        """Set Aqara E1 TRV preset mode directly via 0xFCC0 attribute 0x0272."""
+        aqara_preset = CLIMATE_PRESET_TO_AQARA.get(preset_mode)
+        if aqara_preset is None:
+            self.debug("Preset mode '%s' is not supported", preset_mode)
+            return
+        await write_attributes_safe(
+            self._opple_cluster,
+            {AqaraThermostatSpecificCluster.AttributeDefs.preset.name: aqara_preset},
+        )
+        self.maybe_emit_state_changed_event()
+
+    async def _async_set_heating_setpoint(
+        self, temperature: int, is_away: bool
+    ) -> None:
+        """Write away_preset_temperature when in Away preset, else occupied setpoint."""
+        if is_away:
+            await write_attributes_safe(
+                self._opple_cluster,
+                {
+                    AqaraThermostatSpecificCluster.AttributeDefs.away_preset_temperature.name: temperature
+                },
+            )
+            return
+        await super()._async_set_heating_setpoint(temperature, is_away=False)
+
+
 (
     QuirkBuilder(LUMI, "lumi.airrtc.agl001")
     .replaces(ThermostatCluster)
@@ -965,6 +1095,12 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
     .replaces(AqaraThermostatSpecificCluster)
     .replaces(XiaomiE1OtaCluster, cluster_type=ClusterType.Client)
     .adds(LocalDeviceTemperatureCluster)
+    .replaces_entity(
+        ZhaThermostat,
+        AqaraThermostat,
+        endpoint_id=1,
+        cluster_id=ThermostatCluster.cluster_id,
+    )
     # Remove legacy ZHA-hardcoded entities for this model so the v2 entities below
     # take over their exact unique IDs without creating duplicates. Once
     # zigpy/zha#621 removes these legacy classes from ZHA, drop these filters.
@@ -1045,14 +1181,6 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
         entity_type=EntityType.DIAGNOSTIC,
         translation_key="power_outage_count",
         fallback_name="Power outage count",
-    )
-    .enum(
-        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.preset.name,
-        enum_class=Preset,
-        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
-        unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-preset",
-        translation_key="preset",
-        fallback_name="Preset",
     )
     .enum(
         attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.sensor.name,
