@@ -21,7 +21,7 @@ from zha.application.platforms.switch import (
 )
 import zigpy.types as t
 from zigpy.zcl import ClusterType, foundation
-from zigpy.zcl.clusters.general import Ota
+from zigpy.zcl.clusters.general import Ota, QueryNextImageCommand
 from zigpy.zcl.clusters.hvac import Thermostat
 from zigpy.zcl.foundation import ZCLAttributeDef
 
@@ -45,6 +45,7 @@ XIAOMI_SYSTEM_MODE_MAP = {
     1: Thermostat.SystemMode.Heat,
 }
 
+FIRMWARE_VERSION = 0x00EE
 CALIBRATE = 0x0270
 SYSTEM_MODE = 0x0271
 PRESET = 0x0272
@@ -422,6 +423,12 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
     class AttributeDefs(XiaomiAqaraE1Cluster.AttributeDefs):
         """Attribute definitions."""
 
+        firmware_version: Final = ZCLAttributeDef(
+            id=FIRMWARE_VERSION,
+            type=t.uint32_t,
+            access="rp",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
         calibrate: Final = ZCLAttributeDef(
             id=CALIBRATE,
             type=t.uint8_t,
@@ -508,6 +515,87 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
                 ZCL_SYSTEM_MODE, XIAOMI_SYSTEM_MODE_MAP[value]
             )
         super()._update_attribute(attrid, value)
+        if attrid == FIRMWARE_VERSION and Ota.cluster_id in self.endpoint.out_clusters:
+            self.endpoint.out_clusters[Ota.cluster_id].update_attribute(
+                Ota.AttributeDefs.current_file_version.id, value
+            )
+
+
+class XiaomiE1OtaCluster(CustomCluster, Ota):
+    """OTA cluster that corrects the wrong firmware version reported by the E1 TRV.
+
+    The thermostat reports a low, incorrect ``current_file_version`` in both the OTA
+    attribute (0x0002) and its ``query_next_image`` command, so the device looks
+    permanently out of date and the update entity is stuck on "update available" even
+    right after a successful update. The real, OTA-comparable version is reported on
+    the Aqara manufacturer cluster (attribute 0x00EE); substitute it on all paths.
+
+    This mirrors the ``lumiFileVersion`` override Zigbee2MQTT applies to this model.
+    """
+
+    _last_query_cmd: QueryNextImageCommand | None = None
+
+    def _correct_file_version(self) -> int | None:
+        """Return the real firmware version from the Aqara cluster, if known."""
+        return self.endpoint.opple_cluster.get(FIRMWARE_VERSION)
+
+    @property
+    def last_query_cmd(self) -> QueryNextImageCommand | None:
+        """Return the last OTA query command with the corrected file version."""
+        cmd = self._last_query_cmd
+        if (
+            cmd is not None
+            and (real_version := self._correct_file_version()) is not None
+        ):
+            return cmd.replace(current_file_version=real_version)
+        return cmd
+
+    @last_query_cmd.setter
+    def last_query_cmd(self, value: QueryNextImageCommand | None) -> None:
+        """Store the last OTA query command, correcting the file version if known."""
+        if (
+            value is not None
+            and (real_version := self._correct_file_version()) is not None
+        ):
+            value = value.replace(current_file_version=real_version)
+        self._last_query_cmd = value
+
+    def get(self, key: int | str | foundation.ZCLAttributeDef, default: Any = None):
+        """Return the corrected ``current_file_version`` when known."""
+        if (
+            key
+            in (
+                Ota.AttributeDefs.current_file_version.id,
+                Ota.AttributeDefs.current_file_version.name,
+                Ota.AttributeDefs.current_file_version,
+            )
+            and (real_version := self._correct_file_version()) is not None
+        ):
+            return real_version
+        return super().get(key, default)
+
+    def _update_attribute(self, attrid, value):
+        """Override the device's wrong ``current_file_version`` attribute value."""
+        if (
+            attrid == Ota.AttributeDefs.current_file_version.id
+            and (real_version := self._correct_file_version()) is not None
+        ):
+            value = real_version
+        super()._update_attribute(attrid, value)
+
+    def handle_cluster_request(self, hdr, args, *, dst_addressing=None):
+        """Override the wrong ``current_file_version`` in ``query_next_image``.
+
+        zigpy caches this command as ``last_query_cmd`` and uses its
+        ``current_file_version`` directly to decide whether an image is available, so
+        the value must be corrected before delegating to the base handler.
+        """
+        if (
+            hdr.command_id == self.ServerCommandDefs.query_next_image.id
+            and (real_version := self._correct_file_version()) is not None
+        ):
+            args = args.replace(current_file_version=real_version)
+        super().handle_cluster_request(hdr, args, dst_addressing=dst_addressing)
 
 
 (
@@ -515,7 +603,7 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
     .replaces(ThermostatCluster)
     .replaces(XiaomiPowerConfiguration)
     .replaces(AqaraThermostatSpecificCluster)
-    .replaces(Ota, cluster_type=ClusterType.Client)
+    .replaces(XiaomiE1OtaCluster, cluster_type=ClusterType.Client)
     # Remove legacy ZHA-hardcoded entities for this model so the v2 entities below
     # take over their exact unique IDs without creating duplicates. Once
     # zigpy/zha#621 removes these legacy classes from ZHA, drop these filters.
