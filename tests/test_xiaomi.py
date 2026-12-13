@@ -2086,7 +2086,11 @@ async def test_xiaomi_e1_thermostat_external_temp_internal_mode_and_persistence(
         opple_cluster, "_read_attributes", mock.AsyncMock()
     ) as read_mock:
         succ, fail = await opple_cluster.read_attributes(
-            [attr_defs.external_temperature.name]
+            [
+                attr_defs.external_temperature.name,
+                attr_defs.setup.name,
+                attr_defs.power_outage_count.name,
+            ]
         )
         assert read_mock.call_count == 0
         assert succ == {}
@@ -2138,9 +2142,35 @@ async def test_xiaomi_e1_thermostat_external_temp_internal_mode_and_persistence(
             data_type=None,
             last_updated=TRV_E1_TIMESTAMP,
         ),
+        AttributeCacheRow(
+            ieee=TRV_E1_IEEE,
+            endpoint_id=1,
+            cluster_type=ClusterType.Server,
+            cluster_id=opple_cluster.cluster_id,
+            attr_id=attr_defs.setup.id,
+            manufacturer_code=0x115F,
+            status=foundation.Status.SUCCESS,
+            value=0,
+            data_type=None,
+            last_updated=TRV_E1_TIMESTAMP,
+        ),
+        AttributeCacheRow(
+            ieee=TRV_E1_IEEE,
+            endpoint_id=1,
+            cluster_type=ClusterType.Server,
+            cluster_id=opple_cluster.cluster_id,
+            attr_id=attr_defs.power_outage_count.id,
+            manufacturer_code=0x115F,
+            status=foundation.Status.SUCCESS,
+            value=42,
+            data_type=None,
+            last_updated=TRV_E1_TIMESTAMP,
+        ),
     ]
     device.load_attribute_cache(rows, migrate=True)
     assert opple_cluster.get(attr_defs.external_temperature.name) == 2310
+    assert opple_cluster.get(attr_defs.setup.name) == 0
+    assert opple_cluster.get(attr_defs.power_outage_count.name) == 42
 
 
 async def test_xiaomi_e1_thermostat_external_mode_pushes_cached_temp(
@@ -2169,6 +2199,50 @@ async def test_xiaomi_e1_thermostat_external_mode_pushes_cached_temp(
             *TRV_E1_LINK_FRAMES,
             "aa711344127c05411000158d00019d1b980001005545066000",
         ]
+
+
+async def test_xiaomi_e1_thermostat_heartbeat_parsing(zigpy_device_from_v2_quirk):
+    """Test parsing a real Aqara E1 TRV 0x00F7 TLV heartbeat payload."""
+    device = zigpy_device_from_v2_quirk(LUMI, "lumi.airrtc.agl001", ieee=TRV_E1_IEEE)
+    ep = device.endpoints[1]
+    opple_cluster = ep.opple_cluster
+    thermostat_cluster = ep.thermostat
+    power_cluster = ep.power
+    device_temp_cluster = ep.device_temperature
+    ota_cluster = ep.out_clusters[Ota.cluster_id]
+
+    # Real 0x00F7 heartbeat captured from an Aqara E1 TRV (fw 0.0.0_1030 / 0x0a1e):
+    # tag 3: device_temp=28°C, tag 5: boot_count=41, tag 13: fw=2590 (0x0a1e),
+    # tag 101: preset=0 (Manual), tag 102: local_temp=2480 (24.8°C),
+    # tag 103: internal_setpoint=2300, tag 104: valve_alarm=0, tag 105: battery=5%
+    heartbeat = (
+        b"\x03(\x1c\x05!)\x00\n!\x00\x00\r#\x1e\n\x00\x00"
+        b"\x11#\x01\x00\x00\x00e \x00f)\xb0\tg)\xfc\x08h#\x00\x00\x00\x00i \x05j \x01"
+    )
+    # Calling _parse_aqara_attributes directly has no side effects on cluster state
+    parsed = opple_cluster._parse_aqara_attributes(heartbeat)
+    assert parsed[zhaquirks.xiaomi.BATTERY_PERCENTAGE_REMAINING_ATTRIBUTE] == 5
+    assert opple_cluster.get("power_outage_count") is None
+    assert opple_cluster.get("firmware_version") is None
+
+    opple_cluster.update_attribute(
+        opple_cluster.AttributeDefs.aqara_heartbeat.id, heartbeat
+    )
+
+    assert device_temp_cluster.get("current_temperature") == 2800
+    assert opple_cluster.get("power_outage_count") == 40
+    assert opple_cluster.get("firmware_version") == 0x00000A1E
+    assert ota_cluster.get("current_file_version") == 0x00000A1E
+    assert opple_cluster.get("preset") == 0
+    assert opple_cluster.get("setup") is False
+    assert thermostat_cluster.get("local_temperature") == 2480
+    assert opple_cluster.get("valve_alarm") == 0
+    assert power_cluster.get("battery_percentage_remaining") == 10  # 5% * 2
+
+    # Setup mode (preset == 3) sets setup=True without overwriting preset with an invalid value
+    opple_cluster.update_attribute(opple_cluster.AttributeDefs.preset.id, 3)
+    assert opple_cluster.get("setup") is True
+    assert opple_cluster.get("preset") == 0
 
 
 @pytest.mark.parametrize(

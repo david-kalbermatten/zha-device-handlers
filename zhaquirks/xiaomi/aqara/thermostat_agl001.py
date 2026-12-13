@@ -22,21 +22,36 @@ from zha.application.platforms.switch import (
 )
 import zigpy.types as t
 from zigpy.typing import UNDEFINED, UndefinedType
-from zigpy.zcl import ClusterType, foundation
-from zigpy.zcl.clusters.general import Ota, QueryNextImageCommand
+from zigpy.zcl import (
+    AttributeReadEvent,
+    AttributeReportedEvent,
+    AttributeUpdatedEvent,
+    ClusterType,
+    foundation,
+)
+from zigpy.zcl.clusters.general import DeviceTemperature, Ota, QueryNextImageCommand
 from zigpy.zcl.clusters.hvac import Thermostat
 from zigpy.zcl.foundation import ZCLAttributeDef
 
+from zhaquirks import LocalDataCluster
 from zhaquirks.builder import (
     BinarySensorDeviceClass,
     EntityFilter,
     EntityType,
     NumberDeviceClass,
     QuirkBuilder,
+    SensorStateClass,
     UnitOfTemperature,
 )
 from zhaquirks.clusters import CustomCluster
-from zhaquirks.xiaomi import LUMI, XiaomiAqaraE1Cluster, XiaomiPowerConfiguration
+from zhaquirks.xiaomi import (
+    BATTERY_PERCENTAGE_REMAINING_ATTRIBUTE,
+    LUMI,
+    XIAOMI_AQARA_ATTRIBUTE_E1,
+    XIAOMI_ATTR_5,
+    XiaomiAqaraE1Cluster,
+    XiaomiPowerConfiguration,
+)
 
 XIAOMI_MANUFACTURER_CODE = 0x115F
 
@@ -64,6 +79,13 @@ SENSOR = 0x027E
 BATTERY_PERCENTAGE = 0x040A
 EXTERNAL_TEMPERATURE = 0x1392
 SENSOR_LINK = 0xFFF2
+
+# Device reports preset == 3 while in initial setup mode ("F11" on display)
+SETUP_MODE_PRESET = 0x03
+
+# Local-only attribute IDs (never read/written directly on the wire)
+LOCAL_SETUP_MODE = 0xFFE0
+LOCAL_POWER_OUTAGE_COUNT = 0xFFE1
 
 # Aqara 0xFFF2 external sensor framing protocol constants (matching zigbee2mqtt lumi_trv).
 # The TRV does not talk directly to a temperature sensor; the coordinator emulates a
@@ -482,6 +504,10 @@ class ScheduleSettings(t.LVBytes):
         return result
 
 
+class LocalDeviceTemperatureCluster(LocalDataCluster, DeviceTemperature):
+    """Device temperature cluster populated from the E1 TRV 0x00F7 heartbeat."""
+
+
 class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
     """Aqara manufacturer specific settings."""
 
@@ -491,6 +517,12 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
         firmware_version: Final = ZCLAttributeDef(
             id=FIRMWARE_VERSION,
             type=t.uint32_t,
+            access="rp",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
+        aqara_heartbeat: Final = ZCLAttributeDef(
+            id=XIAOMI_AQARA_ATTRIBUTE_E1,
+            type=t.LVBytes,
             access="rp",
             manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
@@ -584,8 +616,69 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
             access="w",
             manufacturer_code=XIAOMI_MANUFACTURER_CODE,
         )
+        setup: Final = ZCLAttributeDef(
+            id=LOCAL_SETUP_MODE,
+            type=t.Bool,
+            access="r",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
+        power_outage_count: Final = ZCLAttributeDef(
+            id=LOCAL_POWER_OUTAGE_COUNT,
+            type=t.uint16_t,
+            access="r",
+            manufacturer_code=XIAOMI_MANUFACTURER_CODE,
+        )
 
-    LOCAL_ATTRIBUTES: Final[frozenset[int]] = frozenset({EXTERNAL_TEMPERATURE})
+    LOCAL_ATTRIBUTES: Final[frozenset[int]] = frozenset(
+        {
+            LOCAL_SETUP_MODE,
+            LOCAL_POWER_OUTAGE_COUNT,
+            EXTERNAL_TEMPERATURE,
+        }
+    )
+
+    def _parse_aqara_attributes(self, value: bytes) -> dict[str, Any]:
+        """Parse E1 TRV 0x00F7 heartbeat TLV payload using the shared Xiaomi parser."""
+        attributes = super()._parse_aqara_attributes(value)
+
+        # Tag 3 (device temperature) is already mapped to TEMPERATURE by the base parser
+        # and dispatched to endpoint.device_temperature. Map tag 105 so the base handler
+        # dispatches battery percentage to endpoint.power.
+        if (battery := attributes.pop("0xff01-105", None)) is not None:
+            attributes[BATTERY_PERCENTAGE_REMAINING_ATTRIBUTE] = battery
+
+        return attributes
+
+    def _handle_attribute_event(
+        self,
+        event: AttributeReportedEvent | AttributeUpdatedEvent | AttributeReadEvent,
+    ) -> None:
+        """Dispatch E1 TRV-specific 0x00F7 heartbeat fields after shared Xiaomi handling."""
+        super()._handle_attribute_event(event)
+        if event.attribute_id != XIAOMI_AQARA_ATTRIBUTE_E1:
+            return
+
+        attributes = self._parse_aqara_attributes(event.value)
+
+        # Tag 5 counts boots (1 after first power-on); match Z2M's power_outage_count.
+        if (outage_count := attributes.get(XIAOMI_ATTR_5)) is not None:
+            self.update_attribute(
+                LOCAL_POWER_OUTAGE_COUNT, max(int(outage_count) - 1, 0)
+            )
+
+        if (fw_version := attributes.get("0xff01-13")) is not None:
+            self.update_attribute(FIRMWARE_VERSION, fw_version)
+
+        if (preset := attributes.get("0xff01-101")) is not None:
+            self.update_attribute(PRESET, preset)
+
+        if (local_temp := attributes.get("0xff01-102")) is not None:
+            self.endpoint.thermostat.update_attribute(
+                Thermostat.AttributeDefs.local_temperature.id, local_temp
+            )
+
+        if (valve_alarm := attributes.get("0xff01-104")) is not None:
+            self.update_attribute(VALVE_ALARM, valve_alarm)
 
     @staticmethod
     def _build_sensor_mode_frames(
@@ -773,6 +866,11 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
             self.endpoint.thermostat.update_attribute(
                 ZCL_SYSTEM_MODE, XIAOMI_SYSTEM_MODE_MAP[value]
             )
+        elif attrid == PRESET:
+            is_setup = value == SETUP_MODE_PRESET
+            super()._update_attribute(LOCAL_SETUP_MODE, is_setup)
+            if is_setup:
+                return
         elif attrid == SENSOR:
             # Device reports 0=internal, 1 or 2=external
             value = SensorMode.External if value else SensorMode.Internal
@@ -866,6 +964,7 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
     .replaces(XiaomiPowerConfiguration)
     .replaces(AqaraThermostatSpecificCluster)
     .replaces(XiaomiE1OtaCluster, cluster_type=ClusterType.Client)
+    .adds(LocalDeviceTemperatureCluster)
     # Remove legacy ZHA-hardcoded entities for this model so the v2 entities below
     # take over their exact unique IDs without creating duplicates. Once
     # zigpy/zha#621 removes these legacy classes from ZHA, drop these filters.
@@ -901,6 +1000,12 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
         translation_key="valve_detection",
         fallback_name="Valve detection",
     )
+    .switch(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.schedule.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        translation_key="schedule",
+        fallback_name="Schedule",
+    )
     .binary_sensor(
         attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.valve_alarm.name,
         cluster_id=AqaraThermostatSpecificCluster.cluster_id,
@@ -925,6 +1030,21 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
         unique_id_suffix=f"{AqaraThermostatSpecificCluster.cluster_id}-calibrated",
         translation_key="calibrated",
         fallback_name="Calibrated",
+    )
+    .binary_sensor(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.setup.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        entity_type=EntityType.DIAGNOSTIC,
+        translation_key="setup_mode",
+        fallback_name="Setup mode",
+    )
+    .sensor(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.power_outage_count.name,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_type=EntityType.DIAGNOSTIC,
+        translation_key="power_outage_count",
+        fallback_name="Power outage count",
     )
     .enum(
         attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.preset.name,
@@ -967,6 +1087,14 @@ class XiaomiE1OtaCluster(CustomCluster, Ota):
         device_class=NumberDeviceClass.TEMPERATURE,
         translation_key="external_temperature",
         fallback_name="External temperature",
+    )
+    .write_attr_button(
+        attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.calibrate.name,
+        attribute_value=1,
+        cluster_id=AqaraThermostatSpecificCluster.cluster_id,
+        entity_type=EntityType.CONFIG,
+        translation_key="calibrate_valve",
+        fallback_name="Calibrate valve",
     )
     .add_to_registry()
 )
