@@ -80,6 +80,19 @@ class Preset(t.enum8):
     Away = 0x02
 
 
+def _write_succeeded(
+    write_result: list[list[foundation.WriteAttributesStatusRecord]],
+) -> bool:
+    """Return True if a write_attributes response reports all SUCCESS records."""
+    return (
+        bool(write_result)
+        and isinstance(write_result[0], list)
+        and all(
+            record.status == foundation.Status.SUCCESS for record in write_result[0]
+        )
+    )
+
+
 class ThermostatCluster(CustomCluster, Thermostat):
     """Thermostat cluster."""
 
@@ -90,6 +103,14 @@ class ThermostatCluster(CustomCluster, Thermostat):
         )
     }
 
+    def _is_system_mode(self, attr: int | str | foundation.ZCLAttributeDef) -> bool:
+        """Return True if the attribute identifier refers to system_mode."""
+        if attr in (ZCL_SYSTEM_MODE, Thermostat.AttributeDefs.system_mode.name):
+            return True
+        return (
+            isinstance(attr, foundation.ZCLAttributeDef) and attr.id == ZCL_SYSTEM_MODE
+        )
+
     async def read_attributes(
         self,
         attributes: list[int | str | foundation.ZCLAttributeDef],
@@ -97,26 +118,31 @@ class ThermostatCluster(CustomCluster, Thermostat):
     ) -> Any:
         """Pass reading attributes to Xiaomi cluster if applicable."""
         successful_r, failed_r = {}, {}
-        remaining_attributes = attributes.copy()
+        system_mode_attrs = [attr for attr in attributes if self._is_system_mode(attr)]
+        remaining_attributes = [
+            attr for attr in attributes if not self._is_system_mode(attr)
+        ]
 
-        # read system_mode from Xiaomi cluster (can be numeric or string)
-        if ZCL_SYSTEM_MODE in attributes or "system_mode" in attributes:
+        # read system_mode from Xiaomi cluster (can be numeric, string, or ZCLAttributeDef)
+        if system_mode_attrs:
             self.debug("Passing 'system_mode' read to Xiaomi cluster")
 
-            if ZCL_SYSTEM_MODE in attributes:
-                remaining_attributes.remove(ZCL_SYSTEM_MODE)
-            if "system_mode" in attributes:
-                remaining_attributes.remove("system_mode")
-
-            successful_r, failed_r = await self.endpoint.opple_cluster.read_attributes(
+            (
+                opple_success,
+                opple_failed,
+            ) = await self.endpoint.opple_cluster.read_attributes(
                 [SYSTEM_MODE], **kwargs
             )
-            # convert Xiaomi system_mode to ZCL attribute
-            if SYSTEM_MODE in successful_r:
-                mapped_value = XIAOMI_SYSTEM_MODE_MAP[successful_r.pop(SYSTEM_MODE)]
-                successful_r[ZCL_SYSTEM_MODE] = mapped_value
+            # convert Xiaomi system_mode to ZCL attribute, preserving caller keys
+            if SYSTEM_MODE in opple_success:
+                mapped_value = XIAOMI_SYSTEM_MODE_MAP[opple_success[SYSTEM_MODE]]
+                for attr in system_mode_attrs:
+                    successful_r[attr] = mapped_value
                 # Update the thermostat cluster's cache
                 self._update_attribute(ZCL_SYSTEM_MODE, mapped_value)
+            elif SYSTEM_MODE in opple_failed:
+                for attr in system_mode_attrs:
+                    failed_r[attr] = opple_failed[SYSTEM_MODE]
         # read remaining attributes from thermostat cluster
         if remaining_attributes:
             remaining_result = await super().read_attributes(
@@ -133,25 +159,31 @@ class ThermostatCluster(CustomCluster, Thermostat):
     ) -> list[list[foundation.WriteAttributesStatusRecord]]:
         """Pass writing attributes to Xiaomi cluster if applicable."""
         result = []
-        remaining_attributes = attributes.copy()
+        remaining_attributes = {}
         system_mode_value = None
 
-        # check if system_mode is being written (can be numeric or string)
-        if ZCL_SYSTEM_MODE in attributes:
-            remaining_attributes.pop(ZCL_SYSTEM_MODE)
-            system_mode_value = attributes.get(ZCL_SYSTEM_MODE)
-        if "system_mode" in attributes:
-            remaining_attributes.pop("system_mode")
-            system_mode_value = attributes.get("system_mode")
+        # check if system_mode is being written (can be numeric, string, or ZCLAttributeDef)
+        for attr, value in attributes.items():
+            if self._is_system_mode(attr):
+                system_mode_value = value
+            else:
+                remaining_attributes[attr] = value
 
         # write system_mode to Xiaomi cluster if applicable
         if system_mode_value is not None:
             self.debug("Passing 'system_mode' write to Xiaomi cluster")
-            result += await self.endpoint.opple_cluster.write_attributes(
-                {SYSTEM_MODE: min(int(system_mode_value), 1)}, **kwargs
+            xiaomi_value = min(int(system_mode_value), 1)
+            write_result = await self.endpoint.opple_cluster.write_attributes(
+                {SYSTEM_MODE: xiaomi_value}, **kwargs
             )
-            # Update the thermostat cluster's cache
-            self._update_attribute(ZCL_SYSTEM_MODE, system_mode_value)
+            result += write_result
+            # zigpy doesn't call `_update_attribute` on a successful write, so the
+            # Xiaomi cluster can't mirror it: update the thermostat cluster's cache
+            # here, but only if the device accepted the write
+            if kwargs.get("update_cache", True) and _write_succeeded(write_result):
+                self._update_attribute(
+                    ZCL_SYSTEM_MODE, XIAOMI_SYSTEM_MODE_MAP[xiaomi_value]
+                )
 
         # write remaining attributes to thermostat cluster
         if remaining_attributes:
