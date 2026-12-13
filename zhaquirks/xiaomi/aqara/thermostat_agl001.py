@@ -24,6 +24,10 @@ from zha.application.platforms.climate.const import (
 )
 from zha.application.platforms.number import AqaraThermostatAwayTemp
 from zha.application.platforms.select import AqaraThermostatPreset
+from zha.application.platforms.sensor import (
+    SetpointChangeSourceTimestamp,
+    ThermostatHVACAction,
+)
 from zha.application.platforms.switch import (
     AqaraThermostatChildLock,
     AqaraThermostatValveDetection,
@@ -1102,8 +1106,8 @@ class AqaraThermostat(ZhaThermostat):
         cluster_id=ThermostatCluster.cluster_id,
     )
     # Remove legacy ZHA-hardcoded entities for this model so the v2 entities below
-    # take over their exact unique IDs without creating duplicates. Once
-    # zigpy/zha#621 removes these legacy classes from ZHA, drop these filters.
+    # take over their exact unique IDs without creating duplicates, and remove
+    # default Thermostat sensors whose underlying attributes this TRV never reports.
     .removes_entity(
         EntityFilter(entity_cls=AqaraThermostatChildLock),
         EntityFilter(entity_cls=AqaraThermostatWindowDetection),
@@ -1114,6 +1118,8 @@ class AqaraThermostat(ZhaThermostat):
         EntityFilter(entity_cls=AqaraThermostatExternalSensor),
         EntityFilter(entity_cls=AqaraThermostatPreset),
         EntityFilter(entity_cls=AqaraThermostatAwayTemp),
+        EntityFilter(entity_cls=ThermostatHVACAction),
+        EntityFilter(entity_cls=SetpointChangeSourceTimestamp),
     )
     .switch(
         attribute_name=AqaraThermostatSpecificCluster.AttributeDefs.child_lock.name,
